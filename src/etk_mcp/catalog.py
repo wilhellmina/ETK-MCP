@@ -15,6 +15,7 @@ Table and column names are ETK's own (German); the main ones:
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 import threading
@@ -33,6 +34,15 @@ LANGS = {
 }
 
 STEERING = {"L": "LHD", "R": "RHD"}
+
+# Main groups outside the vehicle's own parts: technical literature, service scopes/kits, retrofit &
+# accessories, accessories, shop accessories, universal accessories, inspection kits.
+ACCESSORY_HGS = ["01", "02", "03", "80", "81", "82", "88"]
+
+# Placeholder document numbers in w_si
+DOC_PLACEHOLDERS = {"sieheEtikett": "see label", "> ASAP": "see ASAP", "No Stock": ""}
+
+TOP_SERIES = 15
 
 
 class CatalogError(Exception):
@@ -107,24 +117,35 @@ class Catalog:
         cols = [d[0] for d in cur.description or ()]
         return [dict(zip(cols, r)) for r in cur.fetchall()]  # type: ignore[misc]
 
+    def _texts_in(self, codes: list[int], iso: str, reg: str) -> dict[int, str]:
+        out: dict[int, str] = {}
+        for chunk in _chunks(codes, 900):
+            rows = self.con.execute(
+                f"SELECT ben_textcode, ben_text FROM w_ben_gk WHERE ben_iso = ? AND ben_regiso = ? "
+                f"AND ben_textcode IN ({_qm(chunk)})", (iso, reg, *chunk)).fetchall()
+            out.update((code, text) for code, text in rows if text)
+        return out
+
     def texts(self, codes: Iterable, lang: str | None) -> dict[int, str]:
-        """textcode -> text in `lang`, falling back to English, then German."""
-        want = {int(c) for c in codes if c}
+        """textcode -> text in `lang`, falling back to English, then German.
+        Some entries hold the untranslated German text in other languages' slots; for those the English
+        translation is used when there is one."""
+        want = sorted({int(c) for c in codes if c})
         if not want:
             return {}
-        out: dict[int, str] = {}
-        order = [parse_lang(lang), ("en", ""), ("de", "")]
-        for iso, reg in dict.fromkeys(order):
-            missing = sorted(want - out.keys())
-            if not missing:
-                break
-            for chunk in _chunks(missing, 900):
-                rows = self.con.execute(
-                    f"SELECT ben_textcode, ben_text FROM w_ben_gk WHERE ben_iso = ? AND ben_regiso = ? "
-                    f"AND ben_textcode IN ({','.join('?' * len(chunk))})", (iso, reg, *chunk)).fetchall()
-                for code, text in rows:
-                    if text:
-                        out.setdefault(code, text)
+        iso, reg = parse_lang(lang)
+        out = self._texts_in(want, iso, reg)
+        if (iso, reg) == ("de", ""):
+            return out
+        en = self._texts_in(want, "en", "") if (iso, reg) != ("en", "") else dict(out)
+        de = self._texts_in(want, "de", "")
+        for code in want:
+            text = out.get(code)
+            if not text or (text == de.get(code) and en.get(code) and en[code] != text):
+                if en.get(code):
+                    out[code] = en[code]
+                elif de.get(code):
+                    out[code] = de[code]
         return out
 
     def meta(self) -> dict[str, str]:
@@ -158,17 +179,20 @@ class Catalog:
             out.append((r["br"], name, r["brand"], {"P": "car", "M": "motorcycle"}.get(r["pa"], r["pa"]), r["n"]))
         return table(["series", "name", "brand", "type", "models"], out)
 
-    def find_models(self, query: str = "", series: str = "", limit: int = 60, lang: str | None = None) -> str:
+    def find_models(self, query: str = "", series: str = "", limit: int = 60, lang: str | None = None,
+                    exact_series: bool = False) -> str:
         where, params = [], []
         if series:
-            where.append("UPPER(fztyp_baureihe) = ?")
-            params.append(series.strip().upper())
+            codes = self.series_codes(series, exact_series)
+            where.append(f"UPPER(fztyp_baureihe) IN ({_qm(codes)})")
+            params += codes
         for tok in query.split():
             t = tok.upper()
-            where.append("""(UPPER(fztyp_typschl) = ? OR UPPER(fztyp_baureihe) = ? OR UPPER(fztyp_ktlgausf) = ?
+            codes = self.series_codes(t, exact_series)
+            where.append(f"""(UPPER(fztyp_typschl) = ? OR UPPER(fztyp_baureihe) IN ({_qm(codes)}) OR UPPER(fztyp_ktlgausf) = ?
                             OR fztyp_vbez LIKE ? OR fztyp_erwvbez LIKE ? OR fztyp_motor LIKE ? OR fztyp_karosserie LIKE ?
                             OR CAST(fztyp_mospid AS TEXT) = ?)""")
-            params += [t, t, t, f"%{tok}%", f"%{tok}%", f"{tok}%", f"{tok}%", tok]
+            params += [t, *codes, t, f"%{tok}%", f"%{tok}%", f"{tok}%", f"{tok}%", tok]
         if not where:
             raise CatalogError("give a query (e.g. 'E46 330i', 'AV51', 'M54 touring') or a series code")
         rows = self.q(f"""SELECT * FROM w_fztyp WHERE {' AND '.join(where)}
@@ -188,7 +212,10 @@ class Catalog:
             out.append((mospid, f"{r0['fztyp_baureihe']} {names.get(r0['fztyp_baureihe'], '')}".strip(),
                         r0["fztyp_erwvbez"] or r0["fztyp_vbez"], r0["fztyp_karosserie"], r0["fztyp_ktlgausf"],
                         r0["fztyp_motor"], types, fmt_date(start)))
-        more = f"\n({len(by_mosp) - limit} more; narrow the query)" if len(by_mosp) > limit else ""
+        more = f"\n(showing {limit} of {len(by_mosp)} models; narrow the query)" if len(by_mosp) > limit else ""
+        series_found = {r["fztyp_baureihe"] for r in rows}
+        if not exact_series and any(s + "N" in series_found for s in series_found):
+            more += "\nSeries codes ending in N are the facelift (LCI); exact_series=true leaves them out."
         return table(["mospid", "series", "model", "body", "market", "engine", "type codes (steering)", "from"], out) + more
 
     def model_header(self, mospid: int, lang: str | None = None) -> tuple[dict, str]:
@@ -406,18 +433,63 @@ class Catalog:
                 im.convert("L").save(dst, optimize=True)
         return dst, "png"
 
+    # -- series helpers ----------------------------------------------------------
+
+    def series_codes(self, series: str, exact: bool = False) -> list[str]:
+        """'E92' -> ['E92', 'E92N']: the facelift (LCI) series, coded with an 'N' suffix, is included
+        unless `exact` or the LCI code itself was given."""
+        s = (series or "").strip().upper()
+        if not s:
+            return []
+        return [s] if exact or s.endswith("N") else [s, s + "N"]
+
+    def series_models(self, codes: Sequence[str]) -> dict[int, dict]:
+        """mospid -> model summary for every model of the given series codes (ordered by series, model, body, market)."""
+        codes = list(codes)
+        if not codes:
+            return {}
+        rows = self.q(f"""SELECT fztyp_mospid AS mospid, fztyp_baureihe AS br, fztyp_vbez AS vbez,
+                                 fztyp_karosserie AS body, fztyp_ktlgausf AS market
+                          FROM w_fztyp WHERE fztyp_baureihe IN ({_qm(codes)})
+                          GROUP BY fztyp_mospid
+                          ORDER BY fztyp_baureihe, fztyp_vbez, fztyp_karosserie, fztyp_ktlgausf, fztyp_mospid""", codes)
+        return {r["mospid"]: r for r in rows}
+
+    def _text_codes(self, text: str, lang: str | None) -> list[int]:
+        iso, reg = parse_lang(lang)
+        return [r["c"] for r in self.q("""SELECT ben_textcode AS c FROM w_ben_gk
+                                          WHERE ben_iso = ? AND ben_regiso = ? AND ben_text LIKE ? LIMIT 20000""",
+                                       (iso, reg, f"%{text.strip()}%"))]
+
     # -- parts -------------------------------------------------------------------
 
     def _teil(self, sachnrs: Iterable[str]) -> dict[str, dict]:
         s = sorted({x for x in sachnrs if x})
         if not s:
             return {}
-        rows = self.q(f"SELECT * FROM w_teil WHERE teil_sachnr IN ({','.join('?' * len(s))})", s)
+        rows = self.q(f"SELECT * FROM w_teil WHERE teil_sachnr IN ({_qm(s)})", s)
         return {r["teil_sachnr"]: r for r in rows}
 
     def _pn(self, sachnr: str, teile: dict[str, dict]) -> str:
         t = teile.get(sachnr)
         return fmt_pn(t["teil_hauptgr"], t["teil_untergrup"], sachnr) if t else fmt_pn(None, None, sachnr)
+
+    def _documents(self, docs: list[dict], lang: str | None) -> list[str]:
+        """w_si rows -> 'Installation instructions (EBA): 01 29 0 ...'. Document types are translated via w_abk."""
+        kinds = sorted({d["a"] for d in docs if d["a"]})
+        tcs: dict[str, int] = {}
+        if kinds:
+            for r in self.q(f"""SELECT abk_kuerzel AS k, abk_textcode AS tc FROM w_abk WHERE abk_kuerzel IN ({_qm(kinds)})
+                                ORDER BY abk_art = 'B' DESC""", kinds):
+                tcs.setdefault(r["k"], r["tc"])
+        names = self.texts(tcs.values(), lang)
+        out = []
+        for d in docs:
+            kind = names.get(tcs.get(d["a"]), "") if d["a"] in tcs else ""
+            label = f"{kind} ({d['a']})" if kind else (d["a"] or "")
+            value = DOC_PLACEHOLDERS.get(d["d"], d["d"])
+            out.append(f"{label}: {value}" if value else label)
+        return list(dict.fromkeys(out))
 
     def part_info(self, part_number: str, lang: str | None = None) -> str:
         sachnr = parse_pn(part_number)
@@ -427,8 +499,11 @@ class Catalog:
         names = self.texts([t["teil_textcode"], t["teil_textcode_kom"]], lang)
         lines = [f"{fmt_pn(t['teil_hauptgr'], t['teil_untergrup'], sachnr)} — {names.get(t['teil_textcode'], '')}"
                  + (f" ({t['teil_benennzus']})" if t["teil_benennzus"] else "")]
-        if names.get(t["teil_textcode_kom"]):
-            lines.append(f"Remark: {names[t['teil_textcode_kom']]}")
+        remark = names.get(t["teil_textcode_kom"])
+        if remark:
+            untranslated = (parse_lang(lang) != ("de", "")
+                            and self._texts_in([t["teil_textcode_kom"]], "de", "").get(t["teil_textcode_kom"]) == remark)
+            lines.append(f"Remark{' (German original, no translation)' if untranslated else ''}: {remark}")
         facts = []
         if t["teil_teile_gew"]:
             facts.append(f"weight {t['teil_teile_gew']} kg")
@@ -477,31 +552,33 @@ class Catalog:
             lines.append("Other numbers: " + ", ".join(f["n"] for f in foreign))
         si = self.q("SELECT si_doknr AS d, si_dokart AS a FROM w_si WHERE si_sachnr = ?", (sachnr,))
         if si:
-            lines.append("Service documents: " + ", ".join(f"{s['d']} ({s['a']})" for s in si[:30]))
+            docs = self._documents(si, lang)
+            lines.append("Documents: " + "; ".join(docs[:20]) + (f"; … +{len(docs) - 20} more" if len(docs) > 20 else ""))
 
-        diags = self.q("""SELECT DISTINCT btzeilen_btnr AS btnr FROM w_btzeilen WHERE btzeilen_sachnr = ?""", (sachnr,))
+        diags = [d["btnr"] for d in self.q("SELECT DISTINCT btzeilen_btnr AS btnr FROM w_btzeilen WHERE btzeilen_sachnr = ?", (sachnr,))]
         if diags:
             series = self.q(f"""SELECT f.fztyp_baureihe AS br, COUNT(DISTINCT f.fztyp_mospid) AS n
                                 FROM w_bildtaf_suche s JOIN w_fztyp f ON f.fztyp_mospid = s.bildtafs_mospid
-                                WHERE s.bildtafs_btnr IN ({','.join('?' * len(diags))})
-                                GROUP BY f.fztyp_baureihe ORDER BY f.fztyp_baureihe""", [d["btnr"] for d in diags])
-            lines.append(f"Appears in {len(diags)} diagram(s): " + ", ".join(d["btnr"] for d in diags[:25])
-                         + (" …" if len(diags) > 25 else ""))
+                                WHERE s.bildtafs_btnr IN (SELECT value FROM json_each(?))
+                                GROUP BY f.fztyp_baureihe ORDER BY n DESC, f.fztyp_baureihe""", (json.dumps(diags),))
+            lines.append(f"Appears in {len(diags)} diagram(s): " + ", ".join(diags[:25])
+                         + (f", … +{len(diags) - 25} more" if len(diags) > 25 else ""))
             if series:
-                lines.append("Series (models with those diagrams): " + ", ".join(f"{s['br']}({s['n']})" for s in series))
-            lines.append("Exact model fitment: where_used(part_number).")
+                top, rest = series[:TOP_SERIES], series[TOP_SERIES:]
+                txt = ", ".join(f"{s['br']}({s['n']})" for s in top)
+                if rest:
+                    txt += f", … +{len(rest)} more series ({sum(s['n'] for s in rest)} models)"
+                lines.append(f"Series with those diagrams ({len(series)}, by model count): {txt}")
+            lines.append("Exact model fitment: where_used(part_number[, series]).")
         return "\n".join(lines)
 
-    def where_used(self, part_number: str, series: str = "", lang: str | None = None, limit: int = 40) -> str:
+    def where_used(self, part_number: str, series: str = "", lang: str | None = None, limit: int = 40,
+                   compact: bool = False, exact_series: bool = False) -> str:
         sachnr = parse_pn(part_number)
-        params: list = [sachnr]
-        series_sql = ""
-        if series:
-            series_sql = "AND f.fztyp_baureihe = ?"
-            params.append(series.strip().upper())
+        codes = self.series_codes(series, exact_series)
+        series_sql = f"AND f.fztyp_baureihe IN ({_qm(codes)})" if codes else ""
         rows = self.q(f"""SELECT v.btzeilenv_btnr AS btnr, z.btzeilen_bildposnr AS no, v.btzeilenv_vmenge AS qty,
-                                 f.fztyp_mospid AS mospid, f.fztyp_baureihe AS br, f.fztyp_vbez AS vbez,
-                                 f.fztyp_karosserie AS body, f.fztyp_ktlgausf AS market
+                                 f.fztyp_mospid AS mospid, f.fztyp_baureihe AS br
                           FROM w_btzeilen z
                           JOIN w_bildtaf_suche s ON s.bildtafs_btnr = z.btzeilen_btnr
                           JOIN w_btzeilen_verbauung v ON v.btzeilenv_mospid = s.bildtafs_mospid
@@ -509,103 +586,288 @@ class Catalog:
                           JOIN w_fztyp f ON f.fztyp_mospid = s.bildtafs_mospid
                           WHERE z.btzeilen_sachnr = ? {series_sql}
                           GROUP BY v.btzeilenv_btnr, f.fztyp_mospid, z.btzeilen_pos
-                          ORDER BY f.fztyp_baureihe, v.btzeilenv_btnr, f.fztyp_vbez, f.fztyp_karosserie""", params)
+                          ORDER BY f.fztyp_baureihe, v.btzeilenv_btnr, z.btzeilen_pos""", [sachnr, *codes])
         teil = self._teil([sachnr]).get(sachnr)
         name = self.texts([teil["teil_textcode"]], lang).get(teil["teil_textcode"], "") if teil else ""
         head = f"{self._pn(sachnr, {sachnr: teil} if teil else {})} {name}".strip()
         if not rows:
-            return f"{head}: not used in any model diagram" + (f" of series {series}" if series else "") + "."
-        titles_tc = {r["btnr"]: None for r in rows}
-        bts = self.q(f"SELECT bildtaf_btnr AS b, bildtaf_textc AS tc FROM w_bildtaf WHERE bildtaf_btnr IN ({','.join('?' * len(titles_tc))})",
-                     list(titles_tc))
-        tmap = {b["b"]: b["tc"] for b in bts}
-        titles = self.texts(tmap.values(), lang)
-        grouped: dict[tuple[str, str], dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+            return f"{head}: not used in any model diagram" + (f" of series {', '.join(codes)}" if codes else "") + "."
+        titles = self._diagram_titles({r["btnr"] for r in rows}, lang)
+        all_models = self.series_models(sorted({r["br"] for r in rows}))
+
+        # series -> usage (diagram, callout, qty) -> models; then merge usages that share the same model set
+        usage: dict[str, dict[tuple, set[int]]] = defaultdict(lambda: defaultdict(set))
         for r in rows:
-            grouped[(r["br"], r["btnr"])][f"no {r['no']}, qty {r['qty']}"].append(
-                f"{r['vbez']} {r['body']} {r['market']} [{r['mospid']}]")
-        lines = [f"{head} — used in {len({r['mospid'] for r in rows})} model(s), {len(grouped)} series/diagram combination(s):"]
-        for i, ((br, btnr), uses) in enumerate(grouped.items()):
-            if i >= limit:
-                lines.append(f"… {len(grouped) - limit} more (filter with series=...)")
-                break
-            lines.append(f"- {br} {btnr} {titles.get(tmap.get(btnr), '')}")
-            for use, models in uses.items():
-                lines.append(f"    {use}: " + ", ".join(models))
+            usage[r["br"]][(r["btnr"], r["no"], r["qty"])].add(r["mospid"])
+        groups: list[tuple[str, frozenset, list[tuple]]] = []
+        for br in sorted(usage):
+            by_set: dict[frozenset, list[tuple]] = {}
+            for use, ms in usage[br].items():
+                by_set.setdefault(frozenset(ms), []).append(use)
+            groups += [(br, ms, uses) for ms, uses in by_set.items()]
+
+        n_models = len({r["mospid"] for r in rows})
+        lines = [f"{head} — used in {n_models} model(s) of {len(usage)} series"
+                 + (f" ({', '.join(codes)})" if codes else "") + ":"]
+        last_br = None
+        for br, ms, uses in groups[:limit]:
+            in_series = {m: x for m, x in all_models.items() if x["br"] == br}
+            if br != last_br:
+                lines.append(f"- {br} ({len(in_series)} models in series)")
+                last_br = br
+            callouts: dict[str, list[str]] = {}
+            for btnr, no, qty in uses:
+                callouts.setdefault(btnr, []).append(f"#{no} ×{qty}")
+            use_txt = "; ".join(f"{btnr} {titles.get(btnr, '')} {', '.join(c)}" for btnr, c in callouts.items())
+            lines.append(f"    {use_txt}: {_model_set(ms, in_series, compact)}")
+        if len(groups) > limit:
+            lines.append(f"… showing {limit} of {len(groups)} usage groups; narrow with series=..."
+                         + ("" if compact else " or use compact=true"))
         return "\n".join(lines)
 
-    def search_parts(self, text: str, mospid: int | None = None, series: str = "", lang: str | None = None,
-                     limit: int = 60) -> str:
-        if not text or len(text.strip()) < 2:
-            raise CatalogError("search text must have at least 2 characters")
-        iso, reg = parse_lang(lang)
-        codes = [r["c"] for r in self.q("""SELECT ben_textcode AS c FROM w_ben_gk
-                                           WHERE ben_iso = ? AND ben_regiso = ? AND ben_text LIKE ? LIMIT 20000""",
-                                        (iso, reg, f"%{text.strip()}%"))]
-        if not codes:
-            return f"No {iso} texts contain {text!r}. Try another language (lang='en' or 'de') or a shorter word."
-        import json
-        jcodes = json.dumps(codes)
+    def _diagram_titles(self, btnrs: Iterable[str], lang: str | None) -> dict[str, str]:
+        b = sorted(set(btnrs))
+        if not b:
+            return {}
+        rows = self.q("""SELECT bildtaf_btnr AS b, bildtaf_textc AS tc FROM w_bildtaf
+                         WHERE bildtaf_btnr IN (SELECT value FROM json_each(?))""", (json.dumps(b),))
+        names = self.texts([r["tc"] for r in rows], lang)
+        return {r["b"]: names.get(r["tc"], "") for r in rows}
+
+    def _scope(self, mospid: int | None, series: str, exact_series: bool, lang: str | None):
+        """-> (mospids, models-by-mospid or None for a single model, header line)"""
         if mospid:
             _, header = self.model_header(mospid, lang)
-            rows = self.q("""SELECT v.btzeilenv_btnr AS btnr, z.btzeilen_bildposnr AS no, v.btzeilenv_sachnr AS s,
-                                    v.btzeilenv_vmenge AS qty, v.btzeilenv_textcode AS tc, b.bildtaf_textc AS btc,
-                                    t.teil_hauptgr AS hg, t.teil_untergrup AS ug, t.teil_benennzus AS zus,
-                                    z.btzeilen_eins AS eins, z.btzeilen_auslf AS auslf
-                             FROM w_btzeilen_verbauung v
-                             JOIN w_btzeilen z ON z.btzeilen_btnr = v.btzeilenv_btnr AND z.btzeilen_pos = v.btzeilenv_pos
-                             JOIN w_bildtaf b ON b.bildtaf_btnr = v.btzeilenv_btnr
-                             LEFT JOIN w_teil t ON t.teil_sachnr = v.btzeilenv_sachnr
-                             WHERE v.btzeilenv_mospid = ? AND v.btzeilenv_textcode IN (SELECT value FROM json_each(?))
-                             GROUP BY v.btzeilenv_btnr, v.btzeilenv_pos
-                             ORDER BY v.btzeilenv_btnr, v.btzeilenv_pos LIMIT ?""", (mospid, jcodes, limit + 1))
-            names = self.texts([r["tc"] for r in rows] + [r["btc"] for r in rows], lang)
+            return [mospid], None, header
+        codes = self.series_codes(series, exact_series)
+        models = self.series_models(codes)
+        if not models:
+            raise CatalogError(f"unknown series {series!r}; see list_series")
+        return list(models), models, f"Series {' + '.join(codes)}: {len(models)} models"
+
+    def search_parts(self, text: str = "", mospid: int | None = None, series: str = "", hg: str = "",
+                     diagram: str = "", exclude_accessories: bool = False, group_by_part: bool = False,
+                     lang: str | None = None, limit: int = 60, exact_series: bool = False) -> str:
+        text, diagram = (text or "").strip(), (diagram or "").strip()
+        if len(text) < 2 and len(diagram) < 2:
+            raise CatalogError("give a part name (`text`, 2+ characters) and/or a diagram title (`diagram`)")
+        iso, _ = parse_lang(lang)
+        hgs = parse_hgs(hg)
+        codes = self._text_codes(text, lang) if text else None
+        if codes == []:
+            return f"No {iso} texts contain {text!r}. Try another language (lang='en' or 'de') or a shorter word."
+        if not mospid and not series:
+            if diagram:
+                raise CatalogError("the diagram filter needs mospid or series")
+            return self._search_parts_catalog(text, codes or [], hgs, exclude_accessories, lang, limit)
+        mosps, models, header = self._scope(mospid, series, exact_series, lang)
+
+        where = ["v.btzeilenv_mospid IN (SELECT value FROM json_each(?))"]
+        params: list = [json.dumps(mosps)]
+        if diagram:
+            dcodes = self._text_codes(diagram, lang)
+            btnrs = [r["b"] for r in self.q("""SELECT DISTINCT s.bildtafs_btnr AS b FROM w_bildtaf_suche s
+                                                  JOIN w_bildtaf b ON b.bildtaf_btnr = s.bildtafs_btnr
+                                                  WHERE s.bildtafs_mospid IN (SELECT value FROM json_each(?))
+                                                    AND b.bildtaf_textc IN (SELECT value FROM json_each(?))""",
+                                               (json.dumps(mosps), json.dumps(dcodes)))] if dcodes else []
+            if not btnrs:
+                return f"{header}\nNo diagram titles contain {diagram!r}. Try find_diagrams with a shorter word."
+            where.append("v.btzeilenv_btnr IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(btnrs))
+        if codes is not None:
+            where.append("v.btzeilenv_textcode IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(codes))
+        if hgs:
+            where.append(f"b.bildtaf_hg IN ({_qm(hgs)})")
+            params += hgs
+        if exclude_accessories:
+            where.append(f"b.bildtaf_hg NOT IN ({_qm(ACCESSORY_HGS)})")
+            params += ACCESSORY_HGS
+        rows = self.q(f"""SELECT v.btzeilenv_mospid AS mospid, v.btzeilenv_btnr AS btnr, v.btzeilenv_pos AS pos,
+                                 z.btzeilen_bildposnr AS no, v.btzeilenv_sachnr AS s, v.btzeilenv_vmenge AS qty,
+                                 v.btzeilenv_textcode AS tc, b.bildtaf_textc AS btc, b.bildtaf_hg AS bhg,
+                                 t.teil_hauptgr AS hg, t.teil_untergrup AS ug, t.teil_benennzus AS zus,
+                                 z.btzeilen_eins AS eins, z.btzeilen_auslf AS auslf
+                          FROM w_btzeilen_verbauung v
+                          JOIN w_btzeilen z ON z.btzeilen_btnr = v.btzeilenv_btnr AND z.btzeilen_pos = v.btzeilenv_pos
+                          JOIN w_bildtaf b ON b.bildtaf_btnr = v.btzeilenv_btnr
+                          LEFT JOIN w_teil t ON t.teil_sachnr = v.btzeilenv_sachnr
+                          WHERE {' AND '.join(where)}""", params)
+
+        # one entry per diagram row; with a series, collect which models have it and with what quantity
+        entries: dict[tuple, dict] = {}
+        for r in rows:
+            e = entries.setdefault((r["btnr"], r["pos"]), {**r, "models": set(), "qtys": []})
+            e["models"].add(r["mospid"])
+            if r["qty"] not in e["qtys"]:
+                e["qtys"].append(r["qty"])
+        names = self.texts([e["tc"] for e in entries.values()] + [e["btc"] for e in entries.values()], lang)
+        # real catalog groups first; literature, service kits, retrofit and accessories (01/02/03/80-82/88) last
+        ordered = sorted(entries.values(), key=lambda e: (e["bhg"] in ACCESSORY_HGS, e["btnr"], e["pos"]))
+
+        def models_txt(ms: set) -> str:
+            return "all" if len(ms) == len(models) else f"{len(ms)}/{len(models)}"
+
+        def qty_txt(qs: list) -> str:
+            return "/".join(str(q) for q in qs)
+
+        if group_by_part:
+            parts: dict[str, dict] = {}
+            for e in ordered:
+                p = parts.setdefault(e["s"], {**e, "where": [], "models": set(), "qtys": []})
+                p["where"].append(f"{e['btnr']} #{e['no']}")
+                p["models"] |= e["models"]
+                p["qtys"] += [q for q in e["qtys"] if q not in p["qtys"]]
+            headers = ["part number", "description", "suppl.", "qty", "diagram #"] + (["models"] if models else [])
+            out = [[fmt_pn(p["hg"], p["ug"], p["s"]), names.get(p["tc"], ""), p["zus"] or "", qty_txt(p["qtys"]),
+                    ", ".join(dict.fromkeys(p["where"]))] + ([models_txt(p["models"])] if models else [])
+                   for p in parts.values()]
+            unit = "part numbers"
+        else:
+            headers = (["part number", "description", "suppl.", "qty", "diagram #", "diagram title", "from", "up to"]
+                       + (["models"] if models else []))
             # rows that differ only in conditions look identical here; get_diagram shows the difference
             out = list(dict.fromkeys(
-                (fmt_pn(r["hg"], r["ug"], r["s"]), names.get(r["tc"], ""), r["zus"] or "", r["qty"],
-                 f"{r['btnr']} #{r['no']}", names.get(r["btc"], ""), fmt_date(r["eins"]), fmt_date(r["auslf"]))
-                for r in rows[:limit]))
-            more = "\n(more results; refine the text)" if len(rows) > limit else ""
-            return (f"{header}\n" + table(["part number", "description", "suppl.", "qty", "diagram #", "diagram title",
-                                           "from", "up to"], out, empty=f"No parts matching {text!r} for this model.") + more)
-        params: list = [jcodes]
-        series_sql = ""
-        if series:
-            series_sql = """AND EXISTS (SELECT 1 FROM w_btzeilen z JOIN w_bildtaf_suche s ON s.bildtafs_btnr = z.btzeilen_btnr
-                                        JOIN w_fztyp f ON f.fztyp_mospid = s.bildtafs_mospid
-                                        WHERE z.btzeilen_sachnr = t.teil_sachnr AND f.fztyp_baureihe = ?)"""
-            params.append(series.strip().upper())
+                (fmt_pn(e["hg"], e["ug"], e["s"]), names.get(e["tc"], ""), e["zus"] or "", qty_txt(e["qtys"]),
+                 f"{e['btnr']} #{e['no']}", names.get(e["btc"], ""), fmt_date(e["eins"]), fmt_date(e["auslf"]))
+                + ((models_txt(e["models"]),) if models else ())
+                for e in ordered))
+            unit = "rows"
+        total = len(out)
+        note = ""
+        if total > limit:
+            note = (f"\n(showing {limit} of {total} {unit}; narrow with hg=..., diagram=..., exclude_accessories=true"
+                    + ("" if group_by_part else " or group_by_part=true") + ")")
+        elif total:
+            note = f"\n({total} {unit})"
+        what = " ".join(x for x in (repr(text) if text else "", f"in diagrams titled {diagram!r}" if diagram else "") if x)
+        return f"{header}\n" + table(headers, out[:limit], empty=f"No parts matching {what}.") + note
+
+    def _search_parts_catalog(self, text: str, codes: list[int], hgs: list[str], exclude_accessories: bool,
+                              lang: str | None, limit: int) -> str:
+        where, params = ["t.teil_textcode IN (SELECT value FROM json_each(?))"], [json.dumps(codes)]
+        if hgs:
+            where.append(f"t.teil_hauptgr IN ({_qm(hgs)})")
+            params += hgs
+        if exclude_accessories:
+            where.append(f"t.teil_hauptgr NOT IN ({_qm(ACCESSORY_HGS)})")
+            params += ACCESSORY_HGS
+        cond = " AND ".join(where)
+        total = self.con.execute(f"SELECT COUNT(*) FROM w_teil t WHERE {cond}", params).fetchone()[0]
         rows = self.q(f"""SELECT t.teil_sachnr AS s, t.teil_hauptgr AS hg, t.teil_untergrup AS ug, t.teil_textcode AS tc,
-                                 t.teil_benennzus AS zus, t.teil_bestellbar AS orderable
-                          FROM w_teil t WHERE t.teil_textcode IN (SELECT value FROM json_each(?)) {series_sql}
-                          ORDER BY t.teil_hauptgr, t.teil_untergrup, t.teil_sachnr LIMIT ?""", (*params, limit + 1))
+                                 t.teil_benennzus AS zus, t.teil_bestellbar AS orderable, t.teil_entfall_kez AS entfall
+                          FROM w_teil t WHERE {cond}
+                          ORDER BY t.teil_hauptgr, t.teil_untergrup, t.teil_sachnr LIMIT ?""", (*params, limit))
         names = self.texts([r["tc"] for r in rows], lang)
         out = [(fmt_pn(r["hg"], r["ug"], r["s"]), names.get(r["tc"], ""), r["zus"] or "",
-                "" if r["orderable"] == "J" else "not orderable") for r in rows[:limit]]
-        more = "\n(more results; add series=... or mospid=... to narrow)" if len(rows) > limit else ""
-        return table(["part number", "description", "suppl.", "status"], out, empty=f"No parts matching {text!r}.") + more
+                "; ".join(x for x in ("not orderable" if r["orderable"] != "J" else "",
+                                      "discontinued" if r["entfall"] else "") if x)) for r in rows]
+        note = f"\n(showing {len(out)} of {total} parts)" if total > len(out) else f"\n({total} parts)"
+        return (table(["part number", "description", "suppl.", "notes"], out, empty=f"No parts matching {text!r}.") + note
+                + "\nAdd mospid=... or series=... to see diagrams, callout numbers and quantities.")
+
+    def find_diagrams(self, text: str, mospid: int | None = None, series: str = "", hg: str = "",
+                      lang: str | None = None, limit: int = 80, exact_series: bool = False) -> str:
+        """Diagrams whose title, or whose subgroup's name, contains `text`."""
+        text = (text or "").strip()
+        if len(text) < 2:
+            raise CatalogError("search text must have at least 2 characters")
+        iso, _ = parse_lang(lang)
+        codes = self._text_codes(text, lang)
+        if not codes:
+            return f"No {iso} texts contain {text!r}. Try another language or a shorter word."
+        hgs = parse_hgs(hg)
+        fg_keys = [f"{r['hg']}|{r['fg']}" for r in self.q(
+            """SELECT DISTINCT hgfg_hg AS hg, hgfg_fg AS fg FROM w_hgfg
+               WHERE hgfg_fg <> '00' AND hgfg_textcode IN (SELECT value FROM json_each(?))""", (json.dumps(codes),))]
+        match = ("(b.bildtaf_textc IN (SELECT value FROM json_each(?)) "
+                 "OR b.bildtaf_hg || '|' || b.bildtaf_fg IN (SELECT value FROM json_each(?)))")
+        params: list = [json.dumps(codes), json.dumps(fg_keys)]
+        hg_sql = f"AND b.bildtaf_hg IN ({_qm(hgs)})" if hgs else ""
+        params_hg = list(hgs)
+        if mospid or series:
+            mosps, models, header = self._scope(mospid, series, exact_series, lang)
+            rows = self.q(f"""SELECT b.bildtaf_btnr AS btnr, b.bildtaf_hg AS hg, b.bildtaf_fg AS fg, b.bildtaf_textc AS tc,
+                                     b.bildtaf_produktart AS pa, b.bildtaf_pos AS pos, s.bildtafs_mospid AS mospid,
+                                     s.bildtafs_lenkg AS lenkg, s.bildtafs_automatik AS auto,
+                                     s.bildtafs_eins AS eins, s.bildtafs_auslf AS auslf
+                              FROM w_bildtaf_suche s JOIN w_bildtaf b ON b.bildtaf_btnr = s.bildtafs_btnr
+                              WHERE s.bildtafs_mospid IN (SELECT value FROM json_each(?)) AND {match} {hg_sql}""",
+                          [json.dumps(mosps), *params, *params_hg])
+        else:
+            models, header = None, "All models"
+            rows = self.q(f"""SELECT b.bildtaf_btnr AS btnr, b.bildtaf_hg AS hg, b.bildtaf_fg AS fg, b.bildtaf_textc AS tc,
+                                     b.bildtaf_produktart AS pa, b.bildtaf_pos AS pos
+                              FROM w_bildtaf b WHERE {match} {hg_sql}""", [*params, *params_hg])
+        diagrams: dict[str, dict] = {}
+        for r in rows:
+            d = diagrams.setdefault(r["btnr"], {**r, "models": set()})
+            if "mospid" in r:
+                d["models"].add(r["mospid"])
+        ordered = sorted(diagrams.values(), key=lambda d: (d["hg"] in ACCESSORY_HGS, d["hg"], d["fg"], d["pos"] or 0))
+        titles = self.texts([d["tc"] for d in ordered], lang)
+        gnames: dict[tuple[str, str], str] = {}
+        for pa in {d["pa"] for d in ordered}:
+            gnames.update(self.group_names(pa, lang))
+        headers = ["btnr", "group", "title"]
+        if mospid:
+            headers.append("valid")
+        elif models:
+            headers.append("models")
+        out = []
+        for d in ordered[:limit]:
+            row = [d["btnr"], f"{d['hg']} {d['fg']} {gnames.get((d['hg'], d['fg']), '')}", titles.get(d["tc"], "")]
+            if mospid:
+                row.append(_validity(d.get("lenkg"), d.get("auto"), d.get("eins"), d.get("auslf")))
+            elif models:
+                row.append("all" if len(d["models"]) == len(models) else f"{len(d['models'])}/{len(models)}")
+            out.append(row)
+        total = len(ordered)
+        note = f"\n(showing {limit} of {total} diagrams; add mospid/series/hg to narrow)" if total > limit else f"\n({total} diagrams)"
+        return (f"{header}\n" + table(headers, out, empty=f"No diagrams match {text!r}.") + note
+                + "\nNext: get_diagram(btnr, mospid) or search_parts(text, mospid, diagram=...).")
 
     def fluid_capacities(self, series: str, query: str = "", lang: str | None = None) -> str:
         iso, reg = parse_lang(lang)
         col = {"enUS": "enus"}.get(iso + reg, iso)
         if col not in ("de", "en", "fr", "nl", "it", "es", "sv", "ja", "enus"):
             col = "en"
-        # stored as 'E83' or, for numbered series, with the class digit in front: '3E46'
-        br = series.strip().upper()
-        rows = self.q("""SELECT * FROM w_fuellmengen
-                         WHERE fuellmengen_baureihe = ? OR (length(fuellmengen_baureihe) = 4 AND substr(fuellmengen_baureihe, 2) = ?)
-                         ORDER BY fuellmengen_modell, fuellmengen_typ, fuellmengen_ab""", (br, br))
+        # stored as 'E83' or, for numbered series, with the class digit in front: '3E46'. LCI series ('E92N')
+        # usually share the base series' rows.
+        codes = self.series_codes(series)
+        if codes and codes[0].endswith("N") and len(codes[0]) > 3:
+            codes.append(codes[0][:-1])
+        if not codes:
+            raise CatalogError("give a series code, e.g. 'E46'")
+        rows = self.q(f"""SELECT * FROM w_fuellmengen
+                          WHERE fuellmengen_baureihe IN ({_qm(codes)})
+                             OR (length(fuellmengen_baureihe) = 4 AND substr(fuellmengen_baureihe, 2) IN ({_qm(codes)}))
+                          ORDER BY fuellmengen_modell, fuellmengen_typ, fuellmengen_ab""", [*codes, *codes])
         ql = query.lower().split()
         rows = [r for r in rows if all(any(q in str(r[c] or "").lower() for c in
                                            ("fuellmengen_modell", "fuellmengen_typ", "fuellmengen_motor", "fuellmengen_getriebeben"))
                                        for q in ql)]
+
+        def cap(v) -> str:
+            return "—" if not v else f"{v:g}"
+
+        def note(r: dict) -> str:
+            val, de, en = r[f"fuellmengen_hw_{col}"], r["fuellmengen_hw_de"], r["fuellmengen_hw_en"]
+            if col == "de" or (val and val != de):
+                return val or ""
+            if col not in ("en", "enus") and en and en != de:
+                return f"[en] {en}"
+            return f"[German original, no translation] {de}" if de else ""
+
         out = [(r["fuellmengen_modell"], r["fuellmengen_typ"], r["fuellmengen_motor"], fmt_date(r["fuellmengen_ab"]),
-                fmt_date(r["fuellmengen_bis"]), r["fuellmengen_fm_motor"], r["fuellmengen_getriebeben"], r["fuellmengen_fm_getriebe"],
-                r["fuellmengen_fm_ha"], r["fuellmengen_fm_km_ohneac"], r["fuellmengen_fm_km_mitac"], r["fuellmengen_fm_bremse"],
-                r[f"fuellmengen_hw_{col}"]) for r in rows]
-        return ("Capacities in litres.\n" + table(
+                fmt_date(r["fuellmengen_bis"]), cap(r["fuellmengen_fm_motor"]), r["fuellmengen_getriebeben"],
+                cap(r["fuellmengen_fm_getriebe"]), cap(r["fuellmengen_fm_ha"]), cap(r["fuellmengen_fm_km_ohneac"]),
+                cap(r["fuellmengen_fm_km_mitac"]), cap(r["fuellmengen_fm_bremse"]), note(r)) for r in rows]
+        return ("Capacities in litres; — = no value in the catalog.\n" + table(
             ["model", "type", "engine", "from", "up to", "engine oil", "gearbox", "gearbox oil", "rear axle",
-             "coolant w/o AC", "coolant w/ AC", "brake fluid", "note"], out, empty=f"No fluid capacity data for {series}."))
+             "coolant w/o AC", "coolant w/ AC", "brake fluid", "note"], out,
+            empty=f"No fluid capacity data for {', '.join(codes)}."))
 
     # -- raw SQL -----------------------------------------------------------------
 
@@ -618,7 +880,7 @@ class Catalog:
             cur = self.con.execute(query)
             cols = [d[0] for d in cur.description or ()]
             rows = cur.fetchmany(max_rows + 1)
-        except sqlite3.OperationalError as e:
+        except sqlite3.Error as e:  # incl. ProgrammingError for multiple statements
             if "interrupted" in str(e):
                 raise CatalogError(f"query took longer than {timeout_s:.0f}s and was stopped; add indexed filters") from e
             raise CatalogError(str(e)) from e
@@ -661,3 +923,30 @@ def _validity(lenkg, auto, eins, auslf) -> str:
 def _chunks(seq: list, n: int):
     for i in range(0, len(seq), n):
         yield seq[i:i + n]
+
+
+def _qm(values: Sequence) -> str:
+    """'?,?,?' placeholders for an IN list."""
+    return ",".join("?" * len(values))
+
+
+def parse_hgs(hg: str | None) -> list[str]:
+    """'51, 41' -> ['51', '41']"""
+    return [h.zfill(2) for h in re.split(r"[\s,;/]+", (hg or "").strip()) if h]
+
+
+def _model_set(ms: frozenset | set, in_series: dict[int, dict], compact: bool) -> str:
+    """Describe a set of models relative to all models of their series."""
+    n, total = len(ms), len(in_series)
+
+    def label(m: int) -> str:
+        x = in_series[m]
+        return f"{x['vbez']} {x['body']} {x['market']} [{m}]"
+
+    if n >= total:
+        return f"all {total} models"
+    if compact:
+        return f"{n} of {total} models"
+    if n > total / 2:
+        return f"{n} of {total} models — all except " + ", ".join(label(m) for m in in_series if m not in ms)
+    return f"{n} of {total} models: " + ", ".join(label(m) for m in in_series if m in ms)

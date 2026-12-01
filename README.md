@@ -22,16 +22,22 @@ changes to table or column names.
 | `decode_vin` | VIN (17 chars or last 7) → model, mospid, type code, production month, plant |
 | `find_models` / `list_series` | find a model's `mospid` by series / name / type code / engine / body / market |
 | `list_groups` | main groups of a model, or subgroups + diagrams (`btnr`) of one main group |
+| `find_diagrams` | diagrams whose title or subgroup name contains a word (e.g. "trunk"), for a model, a series or all |
 | `get_diagram` | parts list of a diagram: callout no., part number, name, qty for the model, dates, conditions, notes |
 | `get_diagram_image` | the exploded-view drawing (JPG, or TIFF converted to PNG) |
-| `part_info` | name, weight, orderable/discontinued, supersessions, kit contents, other numbers, usage summary |
-| `where_used` | models and diagrams that use a part, with callout no. and qty |
-| `search_parts` | find parts by name (any of the 19 languages), optionally within one model |
+| `part_info` | name, weight, orderable/discontinued, supersessions, kit contents, other numbers, documents, usage summary |
+| `where_used` | models that use a part, per diagram/callout/qty; identical model sets merged, `compact` for counts only |
+| `search_parts` | find parts by name (any of the 19 languages) within a model or series; filter by main group (`hg`), diagram title (`diagram`), `exclude_accessories`; `group_by_part` |
 | `fluid_capacities` | oil / gearbox / axle / coolant / brake fluid capacities |
 | `sql_query` / `describe_schema` | read-only SQL over the raw ETK tables |
 
 Texts come in 19 languages (`lang`: `ja`, `en`, `de`, `enUS`, `zh`, `zhTW`, ...). The default is `en`;
-set `ETK_LANG=ja` in the server's environment to change it.
+set `ETK_LANG=ja` in the server's environment to change it. Where the catalog only has the German original
+in another language's slot, the English translation is used if there is one; otherwise the German text is
+shown and labelled as untranslated.
+
+A series code also matches its facelift: `E92` covers `E92` and `E92N` (LCI). Pass `exact_series=true`
+for the pre-facelift series only, or ask for `E92N` directly.
 
 ## Setup
 

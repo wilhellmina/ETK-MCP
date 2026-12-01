@@ -22,7 +22,9 @@ Use it instead of scraping RealOEM. Typical flow:
   list_groups(mospid) -> main groups; list_groups(mospid, hg="11") -> diagrams (btnr like 11_2166)
   get_diagram(btnr, mospid) -> parts list with callout no., part numbers, qty, dates, conditions
   get_diagram_image(btnr) -> the exploded-view drawing
-  part_info(part_number), where_used(part_number), search_parts("oil filter", mospid=...)
+  find_diagrams("trunk", mospid=...) -> diagrams by title; then search_parts("clip", mospid, diagram="trunk")
+  part_info(part_number), where_used(part_number[, series, compact]), search_parts("oil filter", mospid=...)
+Series codes include the facelift: 'E92' also matches 'E92N' (LCI) unless exact_series=true.
 Part numbers are 11 digits (11 12 7 501 234); 7-digit short numbers also work.
 Texts exist in 19 languages: pass lang (ja, en, de, enUS, zh, zhTW, fr, ...).
 Dates are production months (YYYY-MM). Quantity 'X' means "as required".
@@ -34,6 +36,10 @@ RO = ToolAnnotations(readOnlyHint=True, openWorldHint=False)
 
 Lang = Annotated[str, Field(description="Text language: ja, en, de, enUS, fr, it, es, nl, sv, zh, zhTW, ko, ru, ... "
                                          f"(default {DEFAULT_LANG})")]
+Series = Annotated[str, Field(description="Series code, e.g. 'E92'. Includes the facelift 'E92N' (LCI) unless exact_series")]
+ExactSeries = Annotated[bool, Field(description="Match the series code exactly: 'E92' without its facelift 'E92N'")]
+Hg = Annotated[str, Field(description="Main group(s) of the diagram, e.g. '51' or '41,51' (11 engine, 34 brakes, "
+                                      "41 body, 51 trim, 61 electrics, ...)")]
 
 
 def tool(fn: Callable) -> Callable:
@@ -58,11 +64,13 @@ def list_series(query: Annotated[str, Field(description="Filter by code/name/bra
 def find_models(query: Annotated[str, Field(description="Words that must all match: series, model name, type code, engine, "
                                                          "body (Lim/Tou/Cou/Cab/Com...), market (ECE/USA/...). "
                                                          "e.g. 'E46 330i Tou', 'AV51', 'F30 M3', 'N54'")] = "",
-                series: Annotated[str, Field(description="Restrict to one series code, e.g. 'E90'")] = "",
+                series: Series = "",
                 limit: int = 60,
+                exact_series: ExactSeries = False,
                 lang: Lang = DEFAULT_LANG) -> str:
-    """Find models and their mospid (model id used by the other tools)."""
-    return catalog.find_models(query, series, limit, lang)
+    """Find models and their mospid (model id used by the other tools). A series code in the query or in
+    `series` also matches its facelift (E92 -> E92 + E92N)."""
+    return catalog.find_models(query, series, limit, lang, exact_series)
 
 
 @tool
@@ -106,22 +114,49 @@ def part_info(part_number: Annotated[str, Field(description="11-digit (111275012
 
 @tool
 def where_used(part_number: Annotated[str, Field(description="11- or 7-digit part number")],
-               series: Annotated[str, Field(description="Optional series filter, e.g. 'E46'")] = "",
-               limit: Annotated[int, Field(description="Max series/diagram groups to list")] = 40,
+               series: Series = "",
+               compact: Annotated[bool, Field(description="Only model counts per usage, no model lists")] = False,
+               limit: Annotated[int, Field(description="Max usage groups to list")] = 40,
+               exact_series: ExactSeries = False,
                lang: Lang = DEFAULT_LANG) -> str:
-    """Which models and diagrams use a part, with callout no. and quantity."""
-    return catalog.where_used(part_number, series, lang, limit)
+    """Which models use a part: per series, each diagram/callout/qty with the models it fits. Usages that fit
+    the same models are merged; 'all N models' or 'all except ...' when that is shorter."""
+    return catalog.where_used(part_number, series, lang, limit, compact, exact_series)
 
 
 @tool
 def search_parts(text: Annotated[str, Field(description="Substring of the part name in `lang`, e.g. 'oil filter', "
-                                                        "'Ölfilter', 'オイル フィルター'")],
-                 mospid: Annotated[int | None, Field(description="Search only this model's diagrams (recommended)")] = None,
-                 series: Annotated[str, Field(description="Or restrict to a series, e.g. 'E46'")] = "",
+                                                        "'Ölfilter', 'クリップ'. May be empty when `diagram` is given")] = "",
+                 mospid: Annotated[int | None, Field(description="Search this model's diagrams (recommended)")] = None,
+                 series: Series = "",
+                 hg: Hg = "",
+                 diagram: Annotated[str, Field(description="Only diagrams whose title contains this text "
+                                                           "(e.g. 'トランク', 'door trim'); needs mospid or series")] = "",
+                 exclude_accessories: Annotated[bool, Field(description="Leave out main groups 01 literature, 02 service "
+                                                                        "kits, 03 retrofit/accessories, 80-82 accessories, "
+                                                                        "88 inspection kits (they are listed last anyway)")] = False,
+                 group_by_part: Annotated[bool, Field(description="One row per part number with all its diagrams")] = False,
                  limit: int = 60,
+                 exact_series: ExactSeries = False,
                  lang: Lang = DEFAULT_LANG) -> str:
-    """Find parts by name. With mospid, results include diagram, callout no. and quantity for that model."""
-    return catalog.search_parts(text, mospid, series, lang, limit)
+    """Find parts by name. With mospid or series: diagram, callout no., quantity (and, for a series, how many of
+    its models have the row). Without either: plain part list."""
+    return catalog.search_parts(text, mospid, series, hg, diagram, exclude_accessories, group_by_part, lang, limit,
+                                exact_series)
+
+
+@tool
+def find_diagrams(text: Annotated[str, Field(description="Substring of the diagram title or subgroup name, "
+                                                         "e.g. 'trunk', 'トランク', 'door trim'")],
+                  mospid: Annotated[int | None, Field(description="Only this model's diagrams (adds validity)")] = None,
+                  series: Series = "",
+                  hg: Hg = "",
+                  limit: int = 80,
+                  exact_series: ExactSeries = False,
+                  lang: Lang = DEFAULT_LANG) -> str:
+    """Find diagrams (btnr) by title. Follow with get_diagram(btnr, mospid) or
+    search_parts(text, mospid, diagram=...) to find a part inside them."""
+    return catalog.find_diagrams(text, mospid, series, hg, lang, limit, exact_series)
 
 
 @tool
@@ -135,7 +170,8 @@ def fluid_capacities(series: Annotated[str, Field(description="Series code, e.g.
 @tool
 def sql_query(query: Annotated[str, Field(description="Read-only SQLite SELECT/WITH query on the ETK tables")],
               max_rows: int = 200) -> str:
-    """Run read-only SQL against the catalog for anything the other tools don't cover.
+    """Run read-only SQL against the catalog for anything the other tools don't cover. The database is opened
+    read-only (SQLite URI mode=ro plus PRAGMA query_only); the statement-type check only gives a clearer error.
     Texts: JOIN w_ben_gk ON ben_textcode = <x>_textcode AND ben_iso = 'en' AND ben_regiso = ''.
     Use describe_schema first; big tables: w_btzeilen_verbauung (59M rows, key mospid, btnr, pos),
     w_ben_gk (2.8M), w_komm (3.3M), w_btzeilen (3M), w_bildtaf_suche (2.4M)."""
