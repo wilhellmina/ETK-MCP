@@ -1,0 +1,8 @@
+# ETK install and data exported from it (BMW's catalog data; never commit it)
+/BMWgroup/
+/data/
+# generated from the local ETK database by `tools\tbtool.ps1 schema 'w_%'`
+/docs/etk_publ_schema.tsv
+.venv/
+__pycache__/
+*.pyc
