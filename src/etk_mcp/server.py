@@ -130,8 +130,9 @@ def search_parts(text: Annotated[str, Field(description="Substring of the part n
                  mospid: Annotated[int | None, Field(description="Search this model's diagrams (recommended)")] = None,
                  series: Series = "",
                  hg: Hg = "",
-                 diagram: Annotated[str, Field(description="Only diagrams whose title contains this text "
-                                                           "(e.g. 'トランク', 'door trim'); needs mospid or series")] = "",
+                 diagram: Annotated[str, Field(description="Only these diagrams: diagram number(s) like '51_5848' "
+                                                           "(comma-separated for several) or a title substring like "
+                                                           "'トランク' / 'door trim'; needs mospid or series")] = "",
                  exclude_accessories: Annotated[bool, Field(description="Leave out main groups 01 literature, 02 service "
                                                                         "kits, 03 retrofit/accessories, 80-82 accessories, "
                                                                         "88 inspection kits (they are listed last anyway)")] = False,

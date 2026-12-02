@@ -20,7 +20,7 @@ import re
 import sqlite3
 import threading
 import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Iterable, Sequence
 
@@ -309,27 +309,51 @@ class Catalog:
             raise CatalogError(f"unknown diagram {btnr!r} (format like 11_2166)")
         return rows[0]
 
-    def comments(self, ids: Iterable, lang: str | None) -> dict[int, str]:
+    def comments(self, ids: Iterable, lang: str | None) -> dict[int, dict]:
+        """Footnote id -> {"text", "codes"}. A footnote is a list of fixed phrases (darstellung 'F': "For vehicles
+        with", "and", ...) and option items ('N': code + text, sign komm_vz '-' = vehicles WITHOUT that option).
+        `codes` holds the signed option codes, e.g. {'-S205A', '+S2MAA'}."""
         ids = sorted({int(i) for i in ids if i})
         if not ids:
             return {}
-        rows = self.q(f"SELECT * FROM w_komm WHERE komm_id IN ({','.join('?' * len(ids))}) ORDER BY komm_id, komm_pos", ids)
+        rows = self.q(f"SELECT * FROM w_komm WHERE komm_id IN ({_qm(ids)}) ORDER BY komm_id, komm_pos", ids)
         names = self.texts([r["komm_textcode"] for r in rows], lang)
-        out: dict[int, list[str]] = defaultdict(list)
+        parts: dict[int, list[tuple[str, str]]] = defaultdict(list)
+        codes: dict[int, set[str]] = defaultdict(set)
         for r in rows:
             text = names.get(r["komm_textcode"], "")
+            if r["komm_darstellung"] == "F":
+                parts[r["komm_id"]].append(("F", text))
+                continue
+            item = f"{r['komm_code']} {text}".strip() if r["komm_code"] else text
+            negated = r["komm_vz"] == "-"
+            if negated:
+                item = f"NOT {item}"
             if r["komm_code"]:
-                text = f"{r['komm_code']} {text}"
-            out[r["komm_id"]].append(text)
-        return {k: " / ".join(t for t in v if t) for k, v in out.items()}
+                codes[r["komm_id"]].add(("-" if negated else "+") + r["komm_code"])
+            parts[r["komm_id"]].append(("N", item))
+        out = {}
+        for kid, ps in parts.items():
+            s, prev = "", None
+            for i, (kind, t) in enumerate(ps):
+                if not t:
+                    continue
+                if not s:  # a leading phrase introduces the list: "For vehicles with: ..."
+                    s = t + (":" if kind == "F" and i + 1 < len(ps) else "")
+                else:
+                    s += (", " if kind == prev == "N" else " ") + t
+                prev = kind
+            out[kid] = {"text": s, "codes": codes[kid]}
+        return out
 
-    def conditions(self, btnr: str, lang: str | None) -> dict[str, str]:
-        """Condition key (btzeilen_bedkez) -> readable expression for one diagram."""
+    def conditions(self, btnr: str, lang: str | None) -> dict[str, dict]:
+        """Condition key (btzeilen_bedkez) -> {"text", "codes", "negated"} for one diagram.
+        Elements with sign '-' mean the vehicle does NOT have that option."""
         terms = self.q("SELECT btebg_kez AS kez, btebg_vz AS vz, btebg_gesamtterm AS term FROM w_bte_bedgesamt WHERE btebg_btnr = ?", (btnr,))
         if not terms:
             return {}
         elems = self.q("""SELECT e.btebe_kez AS kez, e.btebe_ogid AS og, e.btebe_pos AS pos, e.btebe_vz AS vz,
-                                 b.bed_textcode AS tc, s.bedsala_art AS art, s.bedsala_pnr AS pnr
+                                 b.bed_textcode AS tc, s.bedsala_art AS art, s.bedsala_pnr AS pnr, s.bedsala_hz AS hz
                           FROM w_bte_bedelem e LEFT JOIN w_bed b ON b.bed_elemid = e.btebe_elemid
                           LEFT JOIN w_bed_sala s ON s.bedsala_id = e.btebe_elemid
                           WHERE e.btebe_btnr = ? ORDER BY e.btebe_kez, e.btebe_ogid, e.btebe_pos""", (btnr,))
@@ -337,10 +361,17 @@ class Catalog:
                self.q("SELECT btebo_kez AS kez, btebo_ogid AS og, btebo_vart AS vart FROM w_bte_bedog WHERE btebo_btnr = ?", (btnr,))}
         names = self.texts([e["tc"] for e in elems], lang)
         groups: dict[tuple[str, str], list[str]] = defaultdict(list)
+        codes: dict[str, set[str]] = defaultdict(set)
+        uncoded: set[str] = set()  # conditions with free-text elements can't be matched against footnote codes
         for e in elems:
-            code = f"{e['art'] or ''}{e['pnr'] or ''}"
+            code = f"{e['art'] or ''}{e['pnr'] or ''}{e['hz'] or ''}" if e["pnr"] else ""
             label = f"{code} {names.get(e['tc'], '')}".strip() if code else names.get(e["tc"], "?")
-            groups[(e["kez"], e["og"])].append(("without " if e["vz"] == "-" else "") + label)
+            negated = e["vz"] == "-"
+            groups[(e["kez"], e["og"])].append(("NOT " if negated else "") + label)
+            if code:
+                codes[e["kez"]].add(("-" if negated else "+") + code)
+            else:
+                uncoded.add(e["kez"])
         out = {}
         for t in terms:
             def repl(m: re.Match) -> str:
@@ -350,7 +381,9 @@ class Catalog:
                 return f"({s})" if len(items) > 1 else s
             expr = re.sub(r"[A-Z][A-Z_]*", repl, t["term"] or "")
             expr = expr.replace("&", " AND ").replace("|", " OR ").replace("!", "NOT ")
-            out[t["kez"]] = ("NOT " if t["vz"] == "-" else "") + expr
+            negated = t["vz"] == "-"
+            out[t["kez"]] = {"text": ("NOT " if negated else "") + expr,
+                             "codes": set() if t["kez"] in uncoded else codes[t["kez"]], "negated": negated}
         return out
 
     def get_diagram(self, btnr: str, mospid: int | None = None, lang: str | None = None) -> str:
@@ -379,17 +412,28 @@ class Catalog:
             rows = [r for r in rows if r["btzeilen_pos"] in verb]
         tcs = [r["ttc"] for r in rows] + ([v["tc"] for v in verb.values()] if verb else [])
         names = self.texts(tcs, lang)
+        diag_note_id = bt["bildtaf_kommbt"]
         comm = self.comments([c for r in rows for c in (r["btzeilen_kommvor"], r["btzeilen_kommnach"], r["btzeilen_kommbt"])]
-                             + [bt["bildtaf_kommbt"]], lang)
+                             + [diag_note_id], lang)
+        diag_note = comm.get(diag_note_id)
         conds = self.conditions(btnr, lang)
-        out = []
+
+        row_notes: list[list[str]] = []
         for r in rows:
-            v = verb.get(r["btzeilen_pos"]) if verb else None
-            name = names.get(v["tc"]) if v and v["tc"] else None
-            name = name or names.get(r["ttc"], "")
-            notes = [n for n in (comm.get(r["btzeilen_kommvor"]), comm.get(r["btzeilen_kommnach"]), comm.get(r["btzeilen_kommbt"])) if n]
-            if r["btzeilen_bedkez"]:
-                notes.append(f"if {conds.get(r['btzeilen_bedkez'], r['btzeilen_bedkez'])}")
+            # the diagram's own footnote is printed once in the header, not on every row
+            ids = [i for i in dict.fromkeys((r["btzeilen_kommvor"], r["btzeilen_kommnach"], r["btzeilen_kommbt"]))
+                   if i and i != diag_note_id and i in comm]
+            notes = [comm[i]["text"] for i in ids if comm[i]["text"]]
+            stated = set(diag_note["codes"]) if diag_note else set()
+            for i in ids:
+                stated |= comm[i]["codes"]
+            kez = r["btzeilen_bedkez"]
+            if kez:
+                c = conds.get(kez)
+                if c is None:
+                    notes.append(f"if condition {kez}")
+                elif not (c["codes"] and not c["negated"] and c["codes"] <= stated):  # skip if a footnote says the same
+                    notes.append(f"if {c['text']}")
             if r["btzeilen_lenkg"]:
                 notes.append(STEERING.get(r["btzeilen_lenkg"], r["btzeilen_lenkg"]))
             if r["btzeilen_automatik"]:
@@ -398,18 +442,40 @@ class Catalog:
                 notes.append("not orderable")
             if r["entfall"]:
                 notes.append("discontinued")
+            row_notes.append(notes)
+
+        # notes on every row go to the header; long notes that repeat become numbered footnotes
+        common = [n for n in (row_notes[0] if row_notes else []) if len(row_notes) > 1 and all(n in ns for ns in row_notes)]
+        counts = Counter(n for ns in row_notes for n in set(ns) if n not in common)
+        keys: dict[str, str] = {}
+        for ns in row_notes:
+            for n in ns:
+                if n not in common and n not in keys and counts[n] > 1 and len(n) > 30:
+                    keys[n] = f"[{len(keys) + 1}]"
+
+        out = []
+        for r, ns in zip(rows, row_notes):
+            v = verb.get(r["btzeilen_pos"]) if verb else None
+            name = names.get(v["tc"]) if v and v["tc"] else None
+            name = name or names.get(r["ttc"], "")
             row = [r["btzeilen_bildposnr"], fmt_pn(r["hg"], r["ug"], r["btzeilen_sachnr"]), name, r["zus"] or ""]
             if verb is not None:
                 row.append(v["qty"] if v else "")
-            out.append(row + [fmt_date(r["btzeilen_eins"]), fmt_date(r["btzeilen_auslf"]), "; ".join(notes)])
-        if comm.get(bt["bildtaf_kommbt"]):
-            lines.append(f"Note: {comm[bt['bildtaf_kommbt']]}")
+            out.append(row + [fmt_date(r["btzeilen_eins"]), fmt_date(r["btzeilen_auslf"]),
+                              "; ".join(keys.get(n, n) for n in ns if n not in common)])
+        if diag_note and diag_note["text"]:
+            lines.append(f"Diagram note: {diag_note['text']}")
+        if common:
+            lines.append("All rows: " + "; ".join(common))
         headers = ["no", "part number", "description", "suppl."] + (["qty"] if verb is not None else []) + ["from", "up to", "notes"]
         lines.append(table(headers, out))
+        if keys:
+            lines.append("Notes:\n" + "\n".join(f"{k} {n}" for n, k in keys.items()))
         refs = self.q("SELECT bv_btnr_nach AS nach FROM w_bildtaf_verweis WHERE bv_btnr_von = ?", (btnr,))
         if refs:
             lines.append("See also: " + ", ".join(r["nach"] for r in refs))
-        lines.append("'--' rows belong to the row above (e.g. mounting parts). Image: get_diagram_image(btnr).")
+        lines.append("'--' rows belong to the row above (e.g. mounting parts). Conditions: NOT = vehicle without that "
+                     "option. Image: get_diagram_image(btnr).")
         return "\n".join(lines)
 
     def diagram_image_path(self, btnr: str) -> tuple[Path, str]:
@@ -665,14 +731,23 @@ class Catalog:
         where = ["v.btzeilenv_mospid IN (SELECT value FROM json_each(?))"]
         params: list = [json.dumps(mosps)]
         if diagram:
-            dcodes = self._text_codes(diagram, lang)
-            btnrs = [r["b"] for r in self.q("""SELECT DISTINCT s.bildtafs_btnr AS b FROM w_bildtaf_suche s
-                                                  JOIN w_bildtaf b ON b.bildtaf_btnr = s.bildtafs_btnr
-                                                  WHERE s.bildtafs_mospid IN (SELECT value FROM json_each(?))
-                                                    AND b.bildtaf_textc IN (SELECT value FROM json_each(?))""",
-                                               (json.dumps(mosps), json.dumps(dcodes)))] if dcodes else []
-            if not btnrs:
-                return f"{header}\nNo diagram titles contain {diagram!r}. Try find_diagrams with a shorter word."
+            given = parse_btnrs(diagram)
+            if given:  # diagram numbers, e.g. '51_5848' or '51_5848, 51_5847'
+                btnrs = [r["b"] for r in self.q("""SELECT DISTINCT bildtafs_btnr AS b FROM w_bildtaf_suche
+                                                      WHERE bildtafs_mospid IN (SELECT value FROM json_each(?))
+                                                        AND bildtafs_btnr IN (SELECT value FROM json_each(?))""",
+                                                   (json.dumps(mosps), json.dumps(given)))]
+                if not btnrs:
+                    return f"{header}\nDiagram {', '.join(given)} is not in this {'model' if mospid else 'series'}'s catalog."
+            else:      # title text
+                dcodes = self._text_codes(diagram, lang)
+                btnrs = [r["b"] for r in self.q("""SELECT DISTINCT s.bildtafs_btnr AS b FROM w_bildtaf_suche s
+                                                      JOIN w_bildtaf b ON b.bildtaf_btnr = s.bildtafs_btnr
+                                                      WHERE s.bildtafs_mospid IN (SELECT value FROM json_each(?))
+                                                        AND b.bildtaf_textc IN (SELECT value FROM json_each(?))""",
+                                                   (json.dumps(mosps), json.dumps(dcodes)))] if dcodes else []
+                if not btnrs:
+                    return f"{header}\nNo diagram titles contain {diagram!r}. Try find_diagrams with a shorter word."
             where.append("v.btzeilenv_btnr IN (SELECT value FROM json_each(?))")
             params.append(json.dumps(btnrs))
         if codes is not None:
@@ -826,7 +901,7 @@ class Catalog:
         total = len(ordered)
         note = f"\n(showing {limit} of {total} diagrams; add mospid/series/hg to narrow)" if total > limit else f"\n({total} diagrams)"
         return (f"{header}\n" + table(headers, out, empty=f"No diagrams match {text!r}.") + note
-                + "\nNext: get_diagram(btnr, mospid) or search_parts(text, mospid, diagram=...).")
+                + "\nNext: get_diagram(btnr, mospid), or search_parts(text, mospid, diagram=btnr) to find a part in it.")
 
     def fluid_capacities(self, series: str, query: str = "", lang: str | None = None) -> str:
         iso, reg = parse_lang(lang)
@@ -928,6 +1003,15 @@ def _chunks(seq: list, n: int):
 def _qm(values: Sequence) -> str:
     """'?,?,?' placeholders for an IN list."""
     return ",".join("?" * len(values))
+
+
+BTNR_RE = re.compile(r"^\d{2}_[0-9A-Z]{4}$")
+
+
+def parse_btnrs(text: str) -> list[str]:
+    """'51_5848, 51_5847' -> ['51_5848', '51_5847']; [] unless every token is a diagram number."""
+    tokens = [t.upper() for t in re.split(r"[\s,;/]+", (text or "").strip()) if t]
+    return tokens if tokens and all(BTNR_RE.match(t) for t in tokens) else []
 
 
 def parse_hgs(hg: str | None) -> list[str]:
